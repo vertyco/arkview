@@ -2,21 +2,37 @@ import asyncio
 import logging
 import multiprocessing
 import os
+import shutil
 from hashlib import md5
 from logging.handlers import QueueListener
-from time import perf_counter
+from pathlib import Path
+from time import monotonic, perf_counter, time_ns
 
-import orjson
 import psutil
+from pydantic_core import from_json
 
 from common.constants import IS_WINDOWS
 from common.models import cache  # noqa
-from common.parse_worker import read_parse_stats, run_export
+from common.parse_worker import (
+    OWNER_FILE,
+    PARSE_STATS_FILE,
+    read_parse_stats,
+    run_export,
+)
 
 log = logging.getLogger("arkview.exporter")
 
 # Hard ceiling on a single parse (matches the old 15-minute wait budget).
 EXPORT_TIMEOUT: int = 900
+
+# ARK swaps its save file while saving, so a missing map file only counts as
+# gone once it has stayed missing this many seconds.
+MAP_MISSING_GRACE: int = 60
+map_missing_since: float | None = None
+
+# Windows refuses to replace a file that another process has open.
+REPLACE_ATTEMPTS: int = 10
+REPLACE_RETRY_DELAY: float = 0.5
 
 
 def record_parse_stats() -> None:
@@ -174,19 +190,70 @@ async def wipe_output():
         log.info("Cleared exports")
 
 
+def worker_alive(owner_file: Path) -> bool:
+    """Whether the parse child that wrote ``owner_file`` is still running."""
+    try:
+        proc = psutil.Process(int(owner_file.read_text()))
+        # A process younger than the file is a new one that reused the pid.
+        return proc.create_time() <= owner_file.stat().st_mtime + 1
+    except psutil.AccessDenied:
+        return True
+    except (OSError, ValueError, psutil.Error):
+        return False
+
+
+def sweep_run_dirs() -> None:
+    """Delete the work folders of parse children that are no longer running."""
+    for run_dir in cache.output_dir.glob("run-*"):
+        if not worker_alive(run_dir / OWNER_FILE):
+            shutil.rmtree(run_dir, ignore_errors=True)
+    # A save copy sitting directly in the output folder belongs to no worker.
+    shutil.rmtree(cache.output_dir / "scratch", ignore_errors=True)
+
+
+async def publish_exports(run_dir: Path) -> None:
+    """Move a finished parse's files over the served ones, each in one step.
+
+    Only the parent calls this, and only for the child it just saw succeed, so
+    a child that outlived its timeout can never overwrite newer results.
+    """
+    # The stats name the map these files came from, so they go last.
+    for source in [*run_dir.glob("ASV_*.json"), run_dir / PARSE_STATS_FILE]:
+        if not source.exists():
+            continue
+        for attempt in range(1, REPLACE_ATTEMPTS + 1):
+            try:
+                os.replace(source, cache.output_dir / source.name)
+                break
+            except PermissionError as e:
+                if attempt == REPLACE_ATTEMPTS:
+                    log.error(f"Could not replace {source.name}, keeping the old one", exc_info=e)
+                else:
+                    await asyncio.sleep(REPLACE_RETRY_DELAY)
+
+
 async def _process_export():
     global cache
+    global map_missing_since
     map_file = cache.map_file
-    if not map_file or not map_file.exists():
-        log.warning("No map file found")
-        await wipe_output()
+    try:
+        map_file_modified = map_file.stat().st_mtime if map_file else None
+    except FileNotFoundError:
+        map_file_modified = None
+    if map_file_modified is None:
+        if map_missing_since is None:
+            map_missing_since = monotonic()
+            log.warning("No map file found, keeping the current data while waiting for it")
+        elif monotonic() - map_missing_since >= MAP_MISSING_GRACE:
+            await wipe_output()
+            # Export again when the file returns, even with the same timestamp.
+            cache.map_last_modified = 0.0
         return
+    map_missing_since = None
     cluster_dir = cache.cluster_dir
     if cluster_dir and not cluster_dir.exists():
         log.warning("Cluster is set but the specified path does not exist")
     cache.output_dir.mkdir(exist_ok=True)
-
-    map_file_modified = map_file.stat().st_mtime
 
     if cache.map_last_modified:
         if int(cache.map_last_modified) == int(map_file_modified):
@@ -216,6 +283,11 @@ async def _process_export():
     # multi-GB arkparser object graph is reclaimed by the OS and the long-lived
     # server process stays lean.
     cluster_arg = str(cluster_dir) if cluster_dir else None
+    # The child writes into a folder of its own, so the served files are only
+    # ever replaced by whole ones.
+    sweep_run_dirs()
+    run_dir = cache.output_dir / f"run-{time_ns()}"
+    published = False
     ctx = multiprocessing.get_context("spawn")
     # The spawn child cannot configure logging itself without a second
     # RotatingFileHandler fighting this process over logs.log, so it ships its
@@ -227,7 +299,7 @@ async def _process_export():
     listener.start()
     proc = ctx.Process(
         target=run_export,
-        args=(str(map_file), str(cache.output_dir), cluster_arg, priority, log_queue),
+        args=(str(map_file), str(run_dir), cluster_arg, priority, log_queue),
         name="arkview-parser",
         daemon=False,
     )
@@ -262,6 +334,9 @@ async def _process_export():
             log.error("Parse worker exited with code %s", proc.exitcode)
         else:
             log.info("Export completed in %s seconds", int(perf_counter() - start))
+            await publish_exports(run_dir)
+            shutil.rmtree(run_dir, ignore_errors=True)
+            published = True
             record_parse_stats()
     except Exception as e:
         log.error("Parse worker failed", exc_info=e)
@@ -270,6 +345,8 @@ async def _process_export():
         listener.stop()
         log_queue.close()
 
+    if not published:
+        return
     try:
         await load_outputs()
     except Exception as e:
@@ -278,6 +355,13 @@ async def _process_export():
 
 async def load_outputs(target: str = ""):
     global cache
+
+    # The output folder outlives a restart, so it may hold another map's export.
+    source = read_parse_stats(str(cache.output_dir)).get("map_file")
+    if source and cache.map_file and os.path.normcase(source) != os.path.normcase(cache.map_file):
+        log.warning("Discarding the export of another map: %s", source)
+        await wipe_output()
+        return
 
     asv_players = cache.output_dir / "ASV_Players.json"
     if asv_players.exists():
@@ -292,25 +376,9 @@ async def load_outputs(target: str = ""):
         if target and target.lower() != key:
             continue
 
-        # Before reading the file, make sure it is not being accessed by another process
-        waiting = 0
-        while export_file.stat().st_size == 0:
-            await asyncio.sleep(1)
-            waiting += 1
-            if waiting > 10:
-                break
-
-        if waiting > 10:
-            log.error(
-                f"Failed to load {export_file.name}, file remained empty after 10 seconds"
-            )
-            continue
-
-        raw_file = export_file.read_bytes()
-
         log.debug(f"Loading {export_file.name}")
         try:
-            dump = orjson.loads(raw_file)
+            dump = from_json(export_file.read_bytes())
         except Exception as e:
             log.error(f"Failed to load {export_file.name}", exc_info=e)
             continue

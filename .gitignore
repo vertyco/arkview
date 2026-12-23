@@ -139,3 +139,4 @@ build.py
 *.old
 REWRITE_SPEC.md
 tmp_*/
+.tmp/

@@ -12,6 +12,7 @@ import json
 import logging
 import logging.handlers
 import multiprocessing as mp
+import os
 import shutil
 import sys
 import typing as t
@@ -23,6 +24,11 @@ log = logging.getLogger("arkview.parser")
 # the child skipped. The child cannot return a value (it is a Process target, not
 # a Pool callable), and the parent already reads this directory back.
 PARSE_STATS_FILE = "_parse_stats.json"
+
+# Holds the child's pid, so its folder is not deleted while it is still running.
+# Written by the child itself: in a frozen exe the pid the parent sees can belong
+# to the bootloader.
+OWNER_FILE = "owner.pid"
 
 
 def attach_log_queue(log_queue: "mp.Queue[logging.LogRecord] | None") -> None:
@@ -108,9 +114,8 @@ def prepare_scratch_copy(map_path: Path, output_dir: str) -> Path:
 
     Pre: ``map_path`` exists. Post: the returned path exists in the scratch dir
     with the source's mtime preserved (``WorldSave.load`` stamps ``file_mtime``
-    from it). Any leftover scratch dir from a previous parse child is purged
-    first: the previous child has exited (its handles are released), and a
-    failed in-place cleanup there must not accumulate stale multi-GB copies.
+    from it). ``output_dir`` is this child's own folder, so a child that hangs
+    cannot block the next one's copy.
     SQLite sidecars (``-wal``/``-shm``/``-journal``) are copied when present so
     an ASA save opened from the scratch dir sees a consistent database.
     """
@@ -174,6 +179,9 @@ def run_export(
 ) -> None:
     """Parse one save and write ``ASV_*.json`` to ``output_dir``, then return.
 
+    ``output_dir`` is a work folder for this parse alone; the parent moves the
+    files over the served ones once this process has exited successfully.
+
     The process this runs in exits immediately after, so every byte the parse
     allocated is returned to the OS. ``wrap=True`` reproduces the legacy
     ASVExport ``{map, day, time, data}`` envelope that ``load_outputs`` and the
@@ -199,6 +207,9 @@ def run_export(
     map_path = Path(map_file)
     if not map_path.exists():
         raise FileNotFoundError(f"Map file does not exist: {map_file}")
+
+    Path(output_dir).mkdir(parents=True, exist_ok=True)
+    (Path(output_dir) / OWNER_FILE).write_text(str(os.getpid()))
 
     # On Windows, never parse the live save: holding it open (the lazy reader
     # mmaps it for the whole export) blocks ARK's tmp-then-rename save promote,
@@ -317,6 +328,7 @@ def run_export_stages(
     write_parse_stats(
         output_dir,
         {
+            "map_file": str(map_path),
             "player_data_source": source,
             "profiles_loaded": len(save.profiles),
             "profiles_skipped": len(profiles_skipped),

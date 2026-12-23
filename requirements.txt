@@ -3,7 +3,6 @@ arkparser>=0.9.3,<1.0.0
 colorama
 fastapi
 fastapi-utils>=0.8.0
-orjson
 pre-commit
 psutil
 py-cpuinfo
