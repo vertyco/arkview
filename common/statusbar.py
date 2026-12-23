@@ -1,5 +1,5 @@
 import asyncio
-import os
+import ctypes
 from itertools import cycle
 from pathlib import Path
 
@@ -50,14 +50,13 @@ async def status_bar():
     while True:
         current_map = cache.map_file
         current_path = Path(str(current_map)) if current_map else None
-        title = f"title ArkViewer {VERSION}"
+        title = f"ArkViewer {VERSION}"
         if current_path:
             title += f" - {current_path.stem}"
-        # Brackets (not a "|" separator) so cmd's `title` builtin doesn't treat
-        # it as a pipe.
-        title += f" [RAM {_format_bytes(total_rss(self_proc))}]"
-        cmd = f"{title} {next(bar_cycle)}"
+        title += f" [RAM {_format_bytes(total_rss(self_proc))}] {next(bar_cycle)}"
         if cache.syncing:
-            cmd += " [Syncing...]"
-        os.system(cmd)
+            title += " [Syncing...]"
+        # Set directly: cmd's `title` command starts a cmd.exe every time. Without
+        # a console this only returns 0.
+        ctypes.windll.kernel32.SetConsoleTitleW(title)
         await asyncio.sleep(0.15)

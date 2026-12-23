@@ -4,10 +4,13 @@ import asyncio
 import json
 import os
 import queue
+import subprocess
+import sys
 import typing as t
 from pathlib import Path
 
 import arkparser
+import psutil
 import pytest
 
 from common import exporter, parse_worker
@@ -49,6 +52,8 @@ class Workers:
     def __init__(self) -> None:
         self.behaviour: t.Callable[[str, Path], tuple[bool, int | None]] = self.succeed("new")
         self.folders: list[Path] = []
+        self.dies_on_terminate = False
+        self.kills: list[int] = []
 
     @staticmethod
     def succeed(tag: str) -> t.Callable[[str, Path], tuple[bool, int | None]]:
@@ -82,7 +87,8 @@ class Workers:
                 return self.alive
 
             def terminate(self) -> None:
-                pass
+                if workers.dies_on_terminate:
+                    self.alive = False
 
             def kill(self) -> None:
                 pass
@@ -95,6 +101,9 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     fake = Clock()
     monkeypatch.setattr(exporter, "monotonic", fake, raising=False)
     monkeypatch.setattr(exporter, "map_missing_since", None, raising=False)
+    monkeypatch.setattr(exporter, "waiting_for_worker", False, raising=False)
+    monkeypatch.setattr(exporter, "leftovers", {}, raising=False)
+    monkeypatch.setattr(exporter, "last_file_states", None)
     return fake
 
 
@@ -103,6 +112,8 @@ def workers(monkeypatch: pytest.MonkeyPatch) -> Workers:
     fake = Workers()
     monkeypatch.setattr(exporter.multiprocessing, "get_context", lambda _: fake)
     monkeypatch.setattr(exporter, "apply_child_limits", lambda *_: None)
+    # "Hung" workers borrow this process's pid, so a kill must only be recorded.
+    monkeypatch.setattr(psutil.Process, "kill", lambda proc: fake.kills.append(proc.pid))
     return fake
 
 
@@ -215,22 +226,153 @@ def test_old_worker_finishing_late_changes_nothing(box: Path, workers: Workers) 
     workers.behaviour = workers.succeed("newer")
     new_save(box, 300)
     cycle()
-    assert served() == "newer"
+    assert len(workers.folders) == 1, "no second parse while the first still runs"
+    assert stuck.exists() and served() == "old"
 
     write_export(stuck, "stale", str(box))  # the survivor finally writes
     cycle()
     asyncio.run(exporter.load_outputs())
+    assert served() == "old" and on_disk() == "old"
+
+    (stuck / "owner.pid").write_text(str(DEAD_PID))  # and ends
+    cycle()
     assert served() == "newer" and on_disk() == "newer"
+    assert not [p for p in cache.output_dir.iterdir() if p.is_dir()]
+
+
+def test_hung_worker_is_killed_again_and_then_given_up(
+    box: Path, clock: Clock, workers: Workers, caplog: pytest.LogCaptureFixture
+) -> None:
+    def hang(map_file: str, folder: Path) -> tuple[bool, int | None]:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "owner.pid").write_text(str(os.getpid()))
+        return True, None
+
+    workers.behaviour = hang
+    new_save(box, 200)
+    cycle()
+    stuck = workers.folders[-1]
+    workers.behaviour = workers.succeed("newer")
+    new_save(box, 300)
+
+    cycle()
+    clock.now += 30
+    cycle()
+    assert workers.kills == [os.getpid()], "once a minute, not at every look"
+    clock.now += 31
+    cycle()
+    assert len(workers.kills) == 2
+
+    clock.now += 30 * 60 - 62
+    cycle()
+    assert len(workers.folders) == 1 and served() == "old"
+    clock.now += 2
+    cycle()
+    assert served() == "newer" and stuck.exists()
 
     new_save(box, 400)
     cycle()
-    assert stuck.exists(), "a live worker's folder must be left alone"
+    assert len(workers.folders) == 3, "a worker given up on holds nothing back"
+    given_up = [r for r in caplog.records if "without waiting for it" in r.getMessage()]
+    assert len(given_up) == 1 and given_up[0].levelname == "ERROR"
+    assert f"PID {os.getpid()} " in given_up[0].getMessage()
 
-    (stuck / "owner.pid").write_text(str(DEAD_PID))
-    new_save(box, 500)
+
+def test_access_denied_counts_as_alive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def denied(_: psutil.Process) -> float:
+        raise psutil.AccessDenied()
+
+    owner = tmp_path / "owner.pid"
+    owner.write_text(str(os.getpid()))
+    monkeypatch.setattr(psutil.Process, "create_time", denied)
+    assert exporter.worker_alive(owner)
+
+
+@pytest.mark.parametrize("survives, launcher_only", [(False, False), (True, False), (True, True)])
+def test_timeout_is_always_logged(
+    box: Path, workers: Workers, caplog: pytest.LogCaptureFixture, survives: bool, launcher_only: bool
+) -> None:
+    def hang(map_file: str, folder: Path) -> tuple[bool, int | None]:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "owner.pid").write_text(str(os.getpid() if survives else DEAD_PID))
+        return True, None
+
+    workers.behaviour = hang
+    # A launcher dies on terminate while the python child it started lives on.
+    workers.dies_on_terminate = launcher_only or not survives
+    new_save(box, 200)
     cycle()
-    assert not stuck.exists()
-    assert not [p for p in cache.output_dir.iterdir() if p.is_dir()]
+    assert caplog.text.count("Parse timed out after") == 1
+    assert ("survived terminate AND kill" in caplog.text) is survives
+
+
+def test_two_calls_at_once_start_one_worker(box: Path, workers: Workers) -> None:
+    async def both() -> None:
+        await asyncio.gather(exporter.process_export(), exporter.process_export())
+
+    new_save(box, 200)
+    asyncio.run(both())
+    assert len(workers.folders) == 1
+
+
+def test_worker_alive_follows_a_real_process(tmp_path: Path) -> None:
+    owner = tmp_path / "owner.pid"
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        owner.write_text(str(child.pid))
+        assert exporter.worker_alive(owner)
+        os.utime(owner, (100, 100))  # the file is older than the process: a reused pid
+        assert not exporter.worker_alive(owner)
+        exporter.end_worker(owner)
+        assert child.poll() is None, "a stranger with a reused pid is never killed"
+        owner.write_text(str(child.pid))
+        exporter.end_worker(owner)
+        child.wait(10)
+    finally:
+        child.kill()
+        child.wait()
+    assert not exporter.worker_alive(owner)  # ended, though its handle is still open
+
+
+@pytest.mark.parametrize("change", ["rewritten", "added", "removed"])
+def test_one_cluster_change_exports_once(
+    box: Path, workers: Workers, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    cluster = box.with_name("cluster")
+    cluster.mkdir()
+    for name in ("111", "222", "333"):
+        new_save(cluster / name, 100)
+    monkeypatch.setattr(cache, "cluster_dir", cluster)
+    monkeypatch.setattr(cache, "reprocess_on_arkdata_update", True)
+    cycle()  # first look at the folder
+    assert not workers.folders
+
+    if change == "removed":
+        (cluster / "111").unlink()
+    else:
+        new_save(cluster / ("111" if change == "rewritten" else "444"), 200)
+    for _ in range(4):
+        cycle()
+    assert len(workers.folders) == 1
+
+
+def test_cluster_file_vanishing_during_the_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("111", "222"):
+        new_save(tmp_path / name, 100)
+    monkeypatch.setattr(cache, "cluster_dir", tmp_path)
+    monkeypatch.setattr(exporter, "last_file_states", {"111": 100, "222": 100})
+    real_stat = Path.stat
+
+    def stat(path: Path, **kwargs: t.Any) -> os.stat_result:
+        if path.name == "111":
+            raise FileNotFoundError(path)
+        return real_stat(path, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", stat)
+    assert [asyncio.run(exporter.scan_cluster_dir()) for _ in range(3)] == [True, False, False]
 
 
 def test_broken_file_keeps_old_cache_of_that_type(box: Path) -> None:

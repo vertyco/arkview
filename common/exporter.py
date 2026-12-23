@@ -3,6 +3,7 @@ import logging
 import multiprocessing
 import os
 import shutil
+from dataclasses import dataclass
 from hashlib import md5
 from logging.handlers import QueueListener
 from pathlib import Path
@@ -22,13 +23,33 @@ from common.parse_worker import (
 
 log = logging.getLogger("arkview.exporter")
 
-# Hard ceiling on a single parse (matches the old 15-minute wait budget).
-EXPORT_TIMEOUT: int = 900
+# Hard ceiling on a single parse. Slow boxes need over 800 s, and 1500 still ends
+# a stuck one before the next save that ARK writes 30 minutes later.
+EXPORT_TIMEOUT: int = 1500
 
 # ARK swaps its save file while saving, so a missing map file only counts as
 # gone once it has stayed missing this many seconds.
 MAP_MISSING_GRACE: int = 60
 map_missing_since: float | None = None
+
+# A parse worker that outlived its parse is ended again this often, and after
+# this long exports go on without it: each has its own folder and only this
+# process publishes, so it can do no harm to the results.
+WORKER_KILL_RETRY: int = 60
+WORKER_GIVE_UP: int = 30 * 60
+
+
+@dataclass
+class Leftover:
+    since: float
+    next_kill: float
+    given_up: bool = False
+
+
+leftovers: dict[Path, Leftover] = {}
+
+# Set once the wait for a leftover worker has been logged.
+waiting_for_worker: bool = False
 
 # Windows refuses to replace a file that another process has open.
 REPLACE_ATTEMPTS: int = 10
@@ -120,27 +141,18 @@ async def scan_cluster_dir() -> bool:
         log.info(f"Initialized {len(last_file_states)} files in cluster directory")
         return False
 
-    # Check if any file has been modified
-    modified = False
-    current_files = set()
+    # Record every file's time in this one pass: a change that is not written
+    # down here would be seen again at every scan.
+    current: dict[str, int] = {}
     for file in cache.cluster_dir.glob("*"):
         if file.suffix:
             continue
-        current_files.add(file.name)
-        if file.name not in last_file_states:
-            last_file_states[file.name] = int(file.stat().st_mtime)
-            modified = True
-            continue
-        if last_file_states[file.name] != int(file.stat().st_mtime):
-            modified = True
-            break
-
-    # Check if any file has been deleted
-    for file in list(last_file_states.keys()):
-        if file not in current_files:
-            del last_file_states[file]
-            modified = True
-
+        try:
+            current[file.name] = int(file.stat().st_mtime)
+        except FileNotFoundError:
+            continue  # gone since the listing
+    modified = current != last_file_states
+    last_file_states = current
     return modified
 
 
@@ -195,20 +207,52 @@ def worker_alive(owner_file: Path) -> bool:
     try:
         proc = psutil.Process(int(owner_file.read_text()))
         # A process younger than the file is a new one that reused the pid.
-        return proc.create_time() <= owner_file.stat().st_mtime + 1
+        return proc.is_running() and proc.create_time() <= owner_file.stat().st_mtime + 1
     except psutil.AccessDenied:
+        # A process that hangs while ending can answer this.
         return True
     except (OSError, ValueError, psutil.Error):
         return False
 
 
-def sweep_run_dirs() -> None:
-    """Delete the work folders of parse children that are no longer running."""
+def end_worker(owner_file: Path) -> None:
+    """Kill the parse child of ``owner_file``, only when it is certainly that one."""
+    try:
+        proc = psutil.Process(int(owner_file.read_text()))
+        if proc.create_time() <= owner_file.stat().st_mtime + 1:
+            proc.kill()
+    except (OSError, ValueError, psutil.Error) as e:
+        log.debug("Could not end the worker of %s: %s", owner_file, e)
+
+
+def sweep_run_dirs() -> bool:
+    """Delete the work folders of ended parse children and try to end the others.
+
+    Returns True while one of them should still hold back the next parse.
+    """
+    blocking = False
     for run_dir in cache.output_dir.glob("run-*"):
-        if not worker_alive(run_dir / OWNER_FILE):
+        owner_file = run_dir / OWNER_FILE
+        if not worker_alive(owner_file):
             shutil.rmtree(run_dir, ignore_errors=True)
+            leftovers.pop(run_dir, None)
+            continue
+        now = monotonic()
+        leftover = leftovers.setdefault(run_dir, Leftover(since=now, next_kill=now))
+        if now >= leftover.next_kill:
+            leftover.next_kill = now + WORKER_KILL_RETRY
+            end_worker(owner_file)
+        if not leftover.given_up and now - leftover.since >= WORKER_GIVE_UP:
+            leftover.given_up = True
+            log.error(
+                "Parse worker PID %s could not be ended for %s minutes, exporting again without waiting for it",
+                owner_file.read_text() if owner_file.exists() else "unknown",
+                WORKER_GIVE_UP // 60,
+            )
+        blocking = blocking or not leftover.given_up
     # A save copy sitting directly in the output folder belongs to no worker.
     shutil.rmtree(cache.output_dir / "scratch", ignore_errors=True)
+    return blocking
 
 
 async def publish_exports(run_dir: Path) -> None:
@@ -235,6 +279,7 @@ async def publish_exports(run_dir: Path) -> None:
 async def _process_export():
     global cache
     global map_missing_since
+    global waiting_for_worker
     map_file = cache.map_file
     try:
         map_file_modified = map_file.stat().st_mtime if map_file else None
@@ -254,6 +299,15 @@ async def _process_export():
     if cluster_dir and not cluster_dir.exists():
         log.warning("Cluster is set but the specified path does not exist")
     cache.output_dir.mkdir(exist_ok=True)
+    # One parse at a time: one that survived its timeout, or was left by an
+    # earlier run of the viewer, has to end first (or be given up on). Checked before the change
+    # detection below so the pending change is picked up afterwards.
+    if sweep_run_dirs():
+        if not waiting_for_worker:
+            waiting_for_worker = True
+            log.warning("A parse worker is still running, not starting another until it ends")
+        return
+    waiting_for_worker = False
 
     if cache.map_last_modified:
         if int(cache.map_last_modified) == int(map_file_modified):
@@ -285,7 +339,6 @@ async def _process_export():
     cluster_arg = str(cluster_dir) if cluster_dir else None
     # The child writes into a folder of its own, so the served files are only
     # ever replaced by whole ones.
-    sweep_run_dirs()
     run_dir = cache.output_dir / f"run-{time_ns()}"
     published = False
     ctx = multiprocessing.get_context("spawn")
@@ -311,12 +364,14 @@ async def _process_export():
     try:
         await asyncio.to_thread(proc.join, EXPORT_TIMEOUT)
         if proc.is_alive():
+            log.warning("Parse timed out after %ss, stopping the worker", int(perf_counter() - start))
             proc.terminate()
             await asyncio.to_thread(proc.join, 5)
             if proc.is_alive():
                 proc.kill()
                 await asyncio.to_thread(proc.join, 5)
-            if proc.is_alive():
+            # The pid in the owner file too: ending a launcher does not end its child.
+            if proc.is_alive() or worker_alive(run_dir / OWNER_FILE):
                 # A live worker may still hold the world save open; on Windows
                 # that blocks ARK's tmp-then-rename save promote and the world
                 # silently stops saving.
@@ -324,11 +379,6 @@ async def _process_export():
                     "Parse worker PID %s survived terminate AND kill; "
                     "it may be holding the map save open and blocking world saves",
                     proc.pid,
-                )
-            else:
-                log.warning(
-                    "Parse timed out after %ss; worker terminated",
-                    int(perf_counter() - start),
                 )
         elif proc.exitcode != 0:
             log.error("Parse worker exited with code %s", proc.exitcode)

@@ -1,10 +1,32 @@
+import logging
 import os
 import re
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 
 import cpuinfo
 import psutil
+
+log = logging.getLogger("arkview.utils")
+
+# Every look-up by py-cpuinfo starts another process (in the exe, another
+# ArkViewer), so the answer is kept and a failed one is not repeated at once.
+CPU_LOOKUP_RETRY: int = 600
+cpu_brand: str | None = None
+cpu_next_lookup: float = 0.0
+
+
+def get_cpu_type() -> str:
+    global cpu_brand
+    global cpu_next_lookup
+    if cpu_brand is None and monotonic() >= cpu_next_lookup:
+        cpu_next_lookup = monotonic() + CPU_LOOKUP_RETRY
+        try:
+            cpu_brand = cpuinfo.get_cpu_info().get("brand_raw")
+        except Exception as e:
+            log.warning("Could not look up the processor name: %s", e)
+    return cpu_brand or "Unknown"
 
 
 def validate_path(path: Path) -> bool:
@@ -51,8 +73,7 @@ def format_sys_info() -> dict:
     cpu_count = psutil.cpu_count()  # Int
     cpu_perc = psutil.cpu_percent(interval=0.1, percpu=True)  # List of floats
     cpu_freq = psutil.cpu_freq(percpu=True)  # List of Objects
-    cpu_info = cpuinfo.get_cpu_info()  # Dict
-    cpu_type = cpu_info["brand_raw"] if "brand_raw" in cpu_info else "Unknown"
+    cpu_type = get_cpu_type()
 
     # -/-/-/MEM-/-/-/
     ram = psutil.virtual_memory()  # Obj
